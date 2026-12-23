@@ -1863,7 +1863,7 @@ impl Engine {
             return true;
         }
         let want = self.wanted_monitors();
-        self.reopen.failed.keys().any(|hmon| want.contains(hmon) && self.mon_adapters.get(hmon) == Some(&adapter))
+        want.iter().any(|hmon| self.mon_adapters.get(hmon) == Some(&adapter))
     }
 
     /// Drops devices for adapters that nothing needs any more (lets an idle dGPU sleep once its capture and window resources are gone).
