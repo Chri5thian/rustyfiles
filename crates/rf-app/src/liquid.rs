@@ -312,7 +312,7 @@ pub fn slider_parts(id: usize, group: SharedString, p: &Palette, inner_w: f32, f
         .h(px(SL_TRACK_H))
         .rounded_full()
         .bg(slider_track_fill(p.dark))
-        .child(div().h_full().w(px(at.fill_w)).rounded_full().bg(p.accent))
+        .child(crate::rtl::from_the_left(div()).h_full().w(px(at.fill_w)).rounded_full().bg(p.accent))
         .into_any_element();
     let (rest, held) = (slider_thumb(false), slider_thumb(true));
     let now = if dragging { held } else { rest };
@@ -497,9 +497,9 @@ impl Glide {
     }
 }
 
-/// The capsule itself, `top` px from the top of the list's content, as wide as the content.
-pub fn highlight_capsule(top: f32, m: &Metrics, dark: bool) -> AnyElement {
-    div().absolute().left_0().right_0().top(px(top)).h(px(m.hl_h)).rounded_full().bg(highlight_fill(dark)).into_any_element()
+/// The capsule itself, `top` px from the top of the list's content, as wide as the content. `fill`: a theme's own (issue 4980).
+pub fn highlight_capsule(top: f32, m: &Metrics, dark: bool, fill: Option<Hsla>) -> AnyElement {
+    div().absolute().left_0().right_0().top(px(top)).h(px(m.hl_h)).rounded_full().bg(fill.unwrap_or_else(|| highlight_fill(dark))).into_any_element()
 }
 
 #[cfg(test)]

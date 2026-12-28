@@ -10,7 +10,7 @@ use gpui::*;
 use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 
 use super::geometry::{self, Rect};
-use super::viewer::{Prepared, Probe, Viewer, pick};
+use super::viewer::{Prepared, Probe, Viewer, pick_for};
 use crate::look::config::LookSettings;
 use crate::t;
 use crate::theme::{self, Palette};
@@ -61,6 +61,8 @@ pub struct LookWindow {
     /// The bar over the content is on the screen (only for `overlay_titlebar`; the other bar is always there).
     chrome_shown: bool,
     more_open: bool,
+    /// The lower edge of the "More" menu as last laid out.
+    more_bottom: std::rc::Rc<std::cell::Cell<Pixels>>,
     pub(crate) busy: bool,
     /// Gövdeden sürükleme dosyayı dışarı sürükler (kendi sürüklemesi olmayan içerikte).
     pub(crate) drag_by_body: bool,
@@ -161,7 +163,7 @@ impl Drop for LoadAbort {
 /// PDF), the viewer picked here and prepared by the caller.
 pub(crate) async fn load_viewer(path: PathBuf, cx: &mut AsyncApp) -> (Box<dyn Viewer>, Probe) {
     let probe = cx.background_executor().spawn(async move { Probe::read(&path) }).await;
-    let mut viewer = pick(&probe);
+    let mut viewer = cx.update(|cx| pick_for(&probe, cx));
     log::debug!("look: {} → {} (opened off the UI thread)", probe.path.display(), viewer.name());
     if let Some(load) = viewer.loader() {
         let p = probe.clone();
@@ -211,7 +213,7 @@ impl Viewer for Opening {
 /// Dosyaya bakar, görüntüleyiciyi seçer ve hazırlar.
 pub(crate) fn prepare_viewer(path: &std::path::Path, cx: &mut App) -> (Box<dyn Viewer>, Prepared) {
     let probe = Probe::read(path);
-    let mut viewer = pick(&probe);
+    let mut viewer = pick_for(&probe, cx);
     log::debug!("look: {} → {}", path.display(), viewer.name());
     let prepared = viewer.prepare(&probe, cx);
     (viewer, prepared)
@@ -312,6 +314,7 @@ impl LookWindow {
             overlay_titlebar: false,
             chrome_shown: false,
             more_open: false,
+            more_bottom: Default::default(),
             busy: false,
             drag_by_body: true,
             drag_from: None,
@@ -499,7 +502,10 @@ impl LookWindow {
         self.other = None;
         // Another picture in the same window keeps the window as it is: stepping through a folder resized (and re-centred) it on every
         // file, so the full screen the user had shrank to the size of the next picture.
-        self.reload_viewer(false, window, cx);
+        // WHY A SETTING (issue 4759): a PDF then leaves its narrow window to the workbook after it. With it on the window takes each
+        // file's size; a maximized window and a size the user dragged to are kept all the same (`apply`).
+        let fit = cx.global::<LookSettings>().look_fit_each_file;
+        self.reload_viewer(fit, window, cx);
     }
 
     /// Shows two files side by side; the next `set_path` goes back to one.
@@ -558,6 +564,15 @@ impl LookWindow {
                 }
             }
         }));
+    }
+
+    /// Delete in the preview: one file shown, opened from rustyfiles' list (not two compared, nor a file of Explorer's: the
+    /// system-wide preview has no list of ours to delete from).
+    fn delete_shown(&self, permanently: bool, cx: &mut App) {
+        if self.other.is_some() || !super::system::from_app(cx) {
+            return;
+        }
+        crate::look::app::delete(self.path.clone(), permanently);
     }
 
     fn open_file(&self) {
@@ -661,8 +676,9 @@ impl LookWindow {
             .children((!cfg!(target_os = "linux")).then(|| {
                 self.button("look-share", L::Share, t!("Paylaş").into(), false, p).on_click(cx.listener(|v, _, window, cx| v.share(window, cx)))
             }))
+            // (the menu's "Open with" picture: the arrow out of a square looked the same as Open's, Discord thread 1578286199330836593)
             .child(
-                self.button("look-openwith", L::SquareArrowOutUpRight, t!("Birlikte aç").into(), false, p)
+                self.button("look-openwith", L::LayoutGrid, t!("Birlikte aç").into(), false, p)
                     .on_click(cx.listener(|v, _, _, _| v.open_with())),
             )
             .child(self.button("look-open", L::ExternalLink, run_tip, false, p).on_click(cx.listener(|v, _, window, _| {
@@ -695,7 +711,7 @@ impl LookWindow {
                     .overflow_hidden()
                     .gap(space::SM)
                     .when(self.busy, |d| d.child(Icon::new(L::LoaderCircle).size(icon::SM)))
-                    .child(div().flex_1().min_w_0().truncate().child(self.title.clone())),
+                    .child(crate::rtl::cut_name(div().flex_1().min_w_0().truncate(), self.title.clone())),
             ))
             .child(buttons.flex_shrink_0());
         let mut bar = p.title_bar(theme::TITLEBAR_H, content);
@@ -710,7 +726,17 @@ impl LookWindow {
         let item = |id: &'static str, label: &'static str| {
             div().id(id).px_3().py_1p5().rounded(theme::RADIUS_SM).text_sm().hover(|s| s.bg(p.hover)).child(label)
         };
+        let bottom = self.more_bottom.clone();
+        let measure = canvas(
+            move |b, window, _| {
+                if bottom.replace(b.bottom()) != b.bottom() {
+                    window.refresh();
+                }
+            },
+            |_, _, _, _| {},
+        );
         v_flex()
+            .child(measure.absolute().inset_0())
             .absolute()
             .top(theme::TITLEBAR_H)
             .right(px(150.))
@@ -736,7 +762,7 @@ impl LookWindow {
                 cx.notify();
             })))
             // görüntüleyicinin kendi eylemleri
-            .children(self.viewer.more_menu().into_iter().enumerate().map(|(i, m)| {
+            .children(self.viewer.more_menu(cx).into_iter().enumerate().map(|(i, m)| {
                 let action = m.action.clone();
                 div()
                     .id(("more-viewer", i))
@@ -744,18 +770,21 @@ impl LookWindow {
                     .py_1p5()
                     .rounded(theme::RADIUS_SM)
                     .text_sm()
-                    .hover(|s| s.bg(p.hover))
+                    .text_color(if m.enabled { p.text } else { p.text_tertiary })
+                    .when(m.enabled, |d| {
+                        d.hover(|s| s.bg(p.hover)).on_click(cx.listener(move |v, _, window, cx| {
+                            v.more_open = false;
+                            action(window, cx);
+                            cx.notify();
+                        }))
+                    })
                     .child(m.label.clone())
-                    .on_click(cx.listener(move |v, _, window, cx| {
-                        v.more_open = false;
-                        action(window, cx);
-                        cx.notify();
-                    }))
             }))
     }
 
     /// Görüntüleyicinin içeriği; gövdeden sürükleme dosyayı dışarı sürükler.
     fn render_content(&mut self, selection: rf_ui::selection::Selection, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.viewer.menu_reaches(if self.more_open { self.more_bottom.get() } else { px(0.) }, cx);
         let inner = self.viewer.render(window, cx);
         v_flex()
             .id("look-content")
@@ -791,7 +820,7 @@ fn file_title(p: &std::path::Path) -> SharedString {
 impl Render for LookWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::trace::mark("pencere çizildi");
-        let p = Palette::for_window(window);
+        let p = Palette::for_window(window).on_material(super::backdrop(cx.global::<LookSettings>()), window);
         let overlay = self.overlay_titlebar;
         let show_bar = !overlay || self.chrome_shown || self.more_open;
         let selection = rf_ui::selection::Selection::for_window(window, cx).viewer();
@@ -832,6 +861,8 @@ impl Render for LookWindow {
                     } else if v.viewer.on_key(k, m, window, cx) {
                         if ctrl && k == "a" { selection.clear(window); }
                         cx.notify();
+                    } else if k == "delete" && m.shift && !m.control && !m.alt && !m.platform {
+                        v.delete_shown(true, cx);
                     } else if k == "w" && m.control && !m.alt && !m.shift && !m.platform {
                         // Ctrl+W closes what is being looked at, as in a browser or an image viewer (issue 2292)
                         window.remove_window();
@@ -845,6 +876,15 @@ impl Render for LookWindow {
                     "enter" => {
                         v.open_file();
                         window.remove_window();
+                    }
+                    // Delete: the shown file is deleted from the list it was opened from (the list asks, as its own Delete does), and
+                    // the next one is shown. A viewer that uses the key itself has it first.
+                    "delete" => {
+                        if v.viewer.on_key(k, m, window, cx) {
+                            cx.notify();
+                        } else {
+                            v.delete_shown(false, cx);
+                        }
                     }
                     "f11" => window.toggle_fullscreen(),
                     "f5" => v.reload(window, cx),

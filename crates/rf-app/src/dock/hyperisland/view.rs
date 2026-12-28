@@ -84,6 +84,14 @@ fn swap_at(t: f32) -> (f32, f32) {
     (moved, speed / 3.0)
 }
 
+/// The capsule's own paint: the Dock's solid fill when the Dock is set to have no glass (`solid`: its solid background, or popups
+/// that follow an app theme without HyperGlass), else the faint tint over the glass. Only the setting decides, not whether the glass
+/// is running at this moment: deciding on the glass's state turned the capsule into a dark slab on 1.3.4-beta.3 wherever its glass
+/// was slow to start or could not start (Mystic on Discord: "hyperglass also turned black in the update, it was glass before").
+fn capsule_background(fill: Hsla, glass_tint: Hsla, solid: bool) -> Hsla {
+    if solid { fill } else { glass_tint }
+}
+
 impl HyperView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         // a click elsewhere (another program takes the foreground) puts the expanded form back
@@ -179,7 +187,7 @@ impl HyperView {
         let hwnd = self.hwnd;
         let radius = radius.max(0.0);
         cx.spawn(async move |_, _| {
-            rf_win::glass::set_options(hwnd, rf_win::glass::GlassOptions { dark, radius_px: Some(radius), cut_corners: true, shape: Some(shape), shadow: None });
+            rf_win::glass::set_options(hwnd, rf_win::glass::GlassOptions { dark, radius_px: Some(radius), cut_corners: true, shape: Some(shape), shadow: None, notch_ear: None });
             let mut rc = windows::Win32::Foundation::RECT::default();
             let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(windows::Win32::Foundation::HWND(hwnd as *mut _), &mut rc) };
             rf_win::dock::hit::set_region(hwnd, &rf_win::dock::hit::parts(shape, radius, &[], rc.right - rc.left, rc.bottom - rc.top));
@@ -244,7 +252,8 @@ fn icon_of(a: &Activity) -> L {
         Activity::Volume { .. } => L::Volume2,
         Activity::Brightness { .. } => L::Sun,
         Activity::Headset { .. } => L::Headphones,
-        Activity::Power { plugged: true, .. } => L::BatteryCharging,
+        Activity::Power { charging: true, .. } => L::BatteryCharging,
+        Activity::Power { plugged: true, .. } => L::BatteryPlugged,
         Activity::Power { .. } => L::BatteryLow,
         Activity::Language { .. } => L::Keyboard,
         Activity::SafeToRemove { .. } => L::Usb,
@@ -275,7 +284,8 @@ fn words_of(a: &Activity) -> (String, Option<String>, Option<f32>) {
         Activity::Volume { level, .. } => (pct(*level), None, Some(*level)),
         Activity::Brightness { level } => (pct(*level), None, Some(*level)),
         Activity::Headset { name, battery } => (name.clone(), battery.map(|b| format!("{b}%")), None),
-        Activity::Power { plugged: true, percent, .. } => (t!("Şarj oluyor").to_string(), percent.map(|p| format!("{p}%")), None),
+        Activity::Power { charging: true, percent, .. } => (t!("Şarj oluyor").to_string(), percent.map(|p| format!("{p}%")), None),
+        Activity::Power { plugged: true, percent, .. } => (t!("Prize takılı").to_string(), percent.map(|p| format!("{p}%")), None),
         Activity::Power { low: true, percent, .. } => (t!("Pil azaldı").to_string(), percent.map(|p| format!("{p}%")), None),
         Activity::Power { percent, .. } => (t!("Pilde").to_string(), percent.map(|p| format!("{p}%")), None),
         Activity::Language { code } => (code.clone(), None, None),
@@ -321,8 +331,8 @@ impl Render for HyperView {
         let kind = super::model(cx).and_then(|m| m.compact().map(Activity::kind));
         let radius = kind.map_or(cap[3] / 2.0, |k| rules::corner_radius(k, cap[3]));
         self.follow([cap[0] * scale, cap[1] * scale, cap[2] * scale, cap[3] * scale], radius * scale, look.dark, cx);
-        let plain = self.popup.as_ref().is_none_or(|g| g.fallback());
-        let fill = glass_watch::dock_panel_fill(look.dark, plain);
+        let fallback = self.popup.as_ref().is_none_or(|g| g.fallback());
+        let fill = glass_watch::dock_panel_fill(look.dark, fallback);
         let ink = Ink {
             text: look.pal.text().hsla(),
             quiet: look.pal.text_secondary().hsla(),
@@ -369,11 +379,13 @@ impl Render for HyperView {
             }
         };
         self.release_replaced(cx);
+        let font = super::super::host::dock_font(cx);
         div()
             .id("hyperisland")
             .relative()
             .size_full()
-            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(fill).bg(ink.capsule))
+            .when_some(font, |d, f| d.font_family(f))
+            .child(div().absolute().left(px(cap[0])).top(px(cap[1])).w(px(cap[2])).h(px(cap[3])).rounded(px(radius)).bg(capsule_background(fill, ink.capsule, super::super::look::plain() || super::super::look::popup_no_glass())))
             .text_size(px(13.))
             .text_color(ink.text)
             .track_focus(&self.focus)
@@ -709,7 +721,7 @@ fn expanded(
 
 #[cfg(test)]
 mod tests {
-    use super::{Activity, bar_fraction, is_new_track, swap_at, take_unheld};
+    use super::{Activity, bar_fraction, capsule_background, is_new_track, swap_at, take_unheld};
 
     #[test]
     fn a_replaced_cover_is_given_back_once_nothing_draws_it() {
@@ -756,5 +768,15 @@ mod tests {
             assert!(m >= last, "the rows never move back");
             last = m;
         }
+    }
+
+    #[test]
+    fn the_capsule_is_solid_only_when_the_dock_is_set_to_have_no_glass() {
+        let fill = gpui::white();
+        let glass_tint = gpui::black().opacity(0.28);
+
+        assert_eq!(capsule_background(fill, glass_tint, true), fill, "the Dock's solid background");
+        // (with glass chosen the capsule keeps its tint while its glass starts or has failed, as before 1.3.4-beta.3: a dark slab then)
+        assert_eq!(capsule_background(fill, glass_tint, false), glass_tint);
     }
 }

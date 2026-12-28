@@ -96,6 +96,29 @@ pub fn is_minimized(hwnd: isize) -> bool {
     unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(HWND(hwnd as *mut _)).as_bool() }
 }
 
+// The Dock is another process. The program name alone would let a File Explorer click restore
+// an Open/Save dialog or a download window. This property goes away with the window (6700).
+const FILE_MANAGER: windows::core::PCWSTR = windows::core::w!("rustyfiles.FileManager");
+
+pub fn mark_file_manager(hwnd: isize) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    if let Err(e) = unsafe { SetPropW(HWND(hwnd as *mut _), FILE_MANAGER, Some(HANDLE(std::ptr::dangling_mut()))) } {
+        log::warn!("could not mark the file manager window for the Dock: {e}");
+    }
+}
+
+pub fn is_file_manager(hwnd: isize) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetPropW;
+    hwnd != 0 && !unsafe { GetPropW(HWND(hwnd as *mut _), FILE_MANAGER) }.is_invalid()
+}
+
+/// The pointer's current screen coordinates in physical pixels (`None` when the desktop cannot be queried).
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }.ok().map(|()| (pt.x, pt.y))
+}
+
 pub fn maximize(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SW_MAXIMIZE, ShowWindow};
     unsafe {
@@ -131,6 +154,16 @@ pub fn set_app_id(id: &str) {
     let w = crate::wide::wide(id);
     if let Err(e) = unsafe { windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::PCWSTR(w.as_ptr())) } {
         log::warn!("app id: {e}");
+    }
+}
+
+/// Shows and hides this one window without DWM's fade.
+pub fn set_no_transitions(hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute};
+    // (a four-byte BOOL)
+    let off = 1u32;
+    unsafe {
+        let _ = DwmSetWindowAttribute(HWND(hwnd as *mut _), DWMWA_TRANSITIONS_FORCEDISABLED, &off as *const _ as _, std::mem::size_of::<u32>() as u32);
     }
 }
 
@@ -246,6 +279,15 @@ pub fn look_active(hwnd: isize) {
     use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCACTIVATE};
     unsafe {
         SendMessageW(HWND(hwnd as *mut _), WM_NCACTIVATE, Some(WPARAM(1)), Some(LPARAM(0)));
+    }
+}
+
+/// Draws a window as the inactive one it is, after [`look_active`] or a pop-up of the app kept its active look.
+pub fn look_inactive(hwnd: isize) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_NCACTIVATE};
+    unsafe {
+        SendMessageW(HWND(hwnd as *mut _), WM_NCACTIVATE, Some(WPARAM(0)), Some(LPARAM(0)));
     }
 }
 
@@ -423,6 +465,8 @@ fn bring_to_front_inner(hwnd: isize, alt_tap: bool) {
         let h = HWND(hwnd as *mut _);
         let _ = ShowWindow(h, SW_SHOW);
         if SetForegroundWindow(h).as_bool() && GetForegroundWindow() == h {
+            // Windows can give a restored window the foreground and leave it under the other windows (issue 3446)
+            let _ = BringWindowToTop(h);
             return;
         }
         let front = GetForegroundWindow();
@@ -859,6 +903,18 @@ mod hide_tests {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::WM_MOUSEACTIVATE;
+
+    #[test]
+    fn only_the_marked_file_manager_window_is_a_restore_target() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_POPUP};
+        let h = unsafe { CreateWindowExW(WS_EX_NOACTIVATE, windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
+        let id = h.0 as isize;
+        assert!(!is_file_manager(id));
+        mark_file_manager(id);
+        assert!(is_file_manager(id));
+        unsafe { DestroyWindow(h) }.unwrap();
+        assert!(!is_file_manager(id));
+    }
 
     #[test]
     fn only_mouse_activation_is_refused_and_everything_else_goes_to_the_window() {
