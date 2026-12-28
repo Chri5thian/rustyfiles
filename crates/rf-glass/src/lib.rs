@@ -45,7 +45,8 @@
 //! in `engine.rs`, `wgc.rs`, `cover.rs`, `rest.rs` and `docs/design/dock.md`.
 //!
 //! THREADING. One thread ("rf-glass") for the whole process, started by the first [`attach`] and idle (blocked on its channel, no
-//! duplication held) when no window is attached. All D3D / DXGI / DirectComposition objects are made and used on that thread only. The
+//! duplication held) when no window is attached. All D3D / DXGI / DirectComposition objects are made and used on that thread only, but for
+//! one: the layer under the glass of a window that is being dragged is moved by the window's own thread (`slide.rs` says why and how). The
 //! functions here are cheap and can be called from any thread, the UI thread included: they flip an entry in a table and send a command.
 //!
 //! FAILURE NEVER BREAKS THE WINDOW. On any error for a window the engine takes its glass off, lifts the capture exclusion, logs it and
@@ -76,6 +77,7 @@ mod luma;
 mod rest;
 mod retry;
 mod reveal;
+mod slide;
 mod spring;
 #[cfg(test)]
 mod lens_tests;
@@ -361,7 +363,8 @@ pub struct LensSpec {
 }
 
 pub(crate) enum Cmd {
-    Attach { hwnd: isize, opts: GlassOptions },
+    /// `slides`: the window's thread can move the layer under the glass (`slide::hook`).
+    Attach { hwnd: isize, opts: GlassOptions, slides: bool },
     SetOptions { hwnd: isize, opts: GlassOptions },
     SetEffects { hwnd: isize, effects: GlassEffects },
     SetDark { hwnd: isize, dark: bool },
@@ -783,7 +786,9 @@ pub fn attach_with(hwnd: isize, opts: GlassOptions) -> bool {
     states().insert(hwnd, GlassState::Starting);
     // the other processes of ours find this window by the mark and leave it out of their pictures when it is above one of theirs
     crossproc::mark(hwnd, true);
-    if !send(Cmd::Attach { hwnd, opts }) {
+    // (a glass that is a shape in a larger window never gets the layer)
+    let slides = opts.shape.is_none() && slide::hook(hwnd);
+    if !send(Cmd::Attach { hwnd, opts, slides }) {
         crossproc::mark(hwnd, false);
         if affinity {
             let _ = set_affinity(hwnd, false);

@@ -48,6 +48,7 @@ cbuffer CB : register(b0)
     float4 uEffect;  // x: overall opacity multiplier in 0..1 (default 1.0)  y: acrylic frosted-blur intensity in 0..1 (default 0.0)
                      // z: blur-bar underlay blend in 0..1 (default 0.0)  w: blur-bar underlay tone (1.0 = dark, 0.0 = light)
     float4 uEar;     // notch ears, CSS px, shape-centred: x = ear size (0 = none), y = y of the visible top edge the ears hang from
+                     // z: how much of the layer under the glass shows through inside the rim, 0..1 (0 = the glass is whole, see slide.rs)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -482,6 +483,7 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     }
 
     float3 col = 0;
+    float pane = 1.0;                               // share of the glass that is not see-through
     if (cov > 0.0)
     {
         // STEP 1: rim width B and thickness T
@@ -604,13 +606,21 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float shadeGain = (lightUnder > 0.0) ? (uC.w * lerp(1.0, 2.5, lightUnder)) : uC.w;
         float shadeDir = (lightUnder > 0.0) ? lerp(1.0 - lit, 0.25 + 0.75 * (1.0 - lit), lightUnder) : (1.0 - lit);
         float shade = exp(-dz * dz) * shadeGain * aa * shadeDir * edgeRim;
+        [branch] if (uEar.z > 0.0)
+        {
+            // The window is moving: inside the rim the picture comes from the layer below, and of this one only the light stays. The two
+            // lerps below, written as a premultiplied layer. They meet where the rim no longer bends enough to show.
+            float own = lerp(1.0, 1.0 - smoothstep(0.85, 1.0, t), uEar.z);
+            c *= own;
+            pane = own + (1.0 - own) * (1.0 - (1.0 - alpha) * (1.0 - shade));
+        }
         c = lerp(c, float3(1, 1, 1), alpha);
         c = lerp(c, float3(0, 0, 0), shade);
         col = c;
     }
 
     float op = saturate(uEffect.x);
-    float a = (cov + sh) * op;                      // the shadow is black: premultiplied colour = glass * coverage
+    float a = (cov * pane + sh) * op;                      // the shadow is black: premultiplied colour = glass * coverage
     if (uExt.x > 0.5 && (any(isnan(col)) || any(isinf(col)) || isnan(a))) return float4(1, 0, 1, 1);
     float4 o = float4(col * (cov * op), a);
     // the lenses, in slot order; with none (count 0) the picture is exactly the window's own
