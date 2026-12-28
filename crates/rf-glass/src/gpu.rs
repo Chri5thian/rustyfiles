@@ -239,6 +239,7 @@ pub(super) struct Cb {
     /// z: blur-bar underlay blend in 0..1 (default 0.0), w: blur-bar underlay tone (1.0 = dark, 0.0 = light).
     pub effect: [f32; 4],
     /// Notch ears in CSS px, shape-centred: x = ear size, y = y of the visible top edge the ears hang from.
+    /// z: how much of the layer under the glass shows through (`set_see_through`), nothing to do with the ears.
     pub ear: [f32; 4],
 }
 
@@ -887,6 +888,11 @@ impl Prepared {
         self.cb.clip = effects.clip_rect.unwrap_or([-1.0; 4]);
         self.cb.effect = [effects.opacity, effects.acrylic, effects.blur_under, effects.blur_under_dark];
     }
+
+    /// How much of the layer under the glass shows through inside the rim, 0 to 1 (`slide.rs`).
+    pub(super) fn set_see_through(&mut self, share: f32) {
+        self.cb.ear[2] = share;
+    }
 }
 
 /// A draw for a backdrop that is still the one `prep` last put into the region (only the lenses moved): the constant buffer, without
@@ -953,6 +959,16 @@ pub(super) unsafe fn glass_pass(r: &Renderer, region: &Region, p: &Prepared, geo
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Offscreen
 // ---------------------------------------------------------------------------------------------------------------------------------
+
+/// What `paint` draws, as [`render`] returns it.
+#[cfg(test)]
+pub(super) unsafe fn picture_of(r: &Renderer, g: &Geometry, paint: impl FnOnce(&ID3D11RenderTargetView)) -> R<Vec<u8>> {
+    let off = tex2d(&r.g, g.w, g.h, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+    let rtv = rtv_mip(&r.g, &off, DXGI_FORMAT_B8G8R8A8_UNORM, 0)?;
+    r.g.ctx.ClearRenderTargetView(&rtv, &[0.0; 4]);
+    paint(&rtv);
+    readback(&r.g, &off, g.w, g.h, 4)
+}
 
 /// Copy a whole texture into a staging texture and return the bytes, `bpp` bytes per pixel, tightly packed.
 pub(super) unsafe fn readback(g: &Gpu, tex: &ID3D11Texture2D, w: u32, h: u32, bpp: u32) -> R<Vec<u8>> {
