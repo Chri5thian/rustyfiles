@@ -384,6 +384,9 @@ pub(crate) enum Cmd {
     /// A popup menu opened somewhere (the watch thread's event): the windows of other processes are looked at now and not at the
     /// scan's next turn, so that the menu is out of the capture before it has stood in the glass for long.
     ScanNow,
+    /// One of our windows with glass moved or changed its size (the watch thread's event): its place is read now and not after the wait
+    /// for a frame. At most one is sent per look at the windows, see [`notify_moved`].
+    Moved,
     /// Cross-process snip reveal started: pause drawing on the command channel and lift `WDA_EXCLUDEFROMCAPTURE` during `BitBlt`.
     RevealStart,
     /// Cross-process snip reveal ended: restore `WDA_EXCLUDEFROMCAPTURE`, flush DWM, and resume capture.
@@ -408,6 +411,7 @@ impl Cmd {
             Cmd::Freezable { .. } => "freezable",
             Cmd::CareChanged => "care",
             Cmd::ScanNow => "scan",
+            Cmd::Moved => "moved",
             Cmd::RevealStart => "reveal_start",
             Cmd::RevealEnd => "reveal_end",
         }
@@ -470,6 +474,8 @@ static LENSES_SENT: Mutex<BTreeMap<(isize, u8), LensSpec>> = Mutex::new(BTreeMap
 static LOOK: Mutex<LookParams> = Mutex::new(LookParams::DEFAULT);
 /// True while `CaptureMode::Affinity` has temporarily lifted `WDA_EXCLUDEFROMCAPTURE` for Rustyfiles's own snip capture.
 static REVEALING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// A `Cmd::Moved` is queued that the engine has not acted on. A drag reports every step, far more often than the engine draws.
+static MOVE_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub(crate) fn is_revealing() -> bool {
     REVEALING.load(Ordering::Acquire)
@@ -658,6 +664,18 @@ fn send(mut cmd: Cmd) -> bool {
 /// Sends a command only if the engine thread is running (a detach must not start it). Whether it was sent.
 fn send_if_running(cmd: Cmd) -> bool {
     engine().as_ref().is_some_and(|tx| tx.send(cmd).is_ok())
+}
+
+/// Watch thread side: one of our windows with glass moved.
+pub(crate) fn notify_moved() {
+    if !MOVE_PENDING.swap(true, Ordering::AcqRel) && !send_if_running(Cmd::Moved) {
+        MOVE_PENDING.store(false, Ordering::Release);
+    }
+}
+
+/// Engine side: called right BEFORE the windows are measured, so that a move during the measuring or the drawing is reported again.
+pub(crate) fn clear_move_pending() {
+    MOVE_PENDING.store(false, Ordering::Release);
 }
 
 /// Engine side: the window now has glass (only if the app has not detached it in the meantime).

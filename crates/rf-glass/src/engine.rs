@@ -80,8 +80,9 @@ const IDLE_WAIT: Duration = Duration::from_millis(250);
 /// AcquireNextFrame's wait on the first monitor with a duplication, and the sleep of a turn that waited nowhere.
 const FRAME_WAIT_MS: u32 = 8;
 /// The same wait once nothing has happened for `QUIET_AFTER` (no frame, no window that moved, no command): a frame still ends the wait at
-/// once, so only the notice of a window that starts to move is slower, by this much and only for the first turn. On an idle desktop this
-/// is what keeps the thread from waking 125 times a second.
+/// once, so only the notice of a window that starts to move is slower, where no event ends the wait for it (Desktop Duplication, or
+/// `watch.rs` without its hook), by this much and only for the first turn. On an idle desktop this is what keeps the thread from waking
+/// 125 times a second.
 const QUIET_WAIT_MS: u32 = 50;
 const QUIET_AFTER: Duration = Duration::from_secs(1);
 /// While a window has a lens (even at rest) and the capture is Desktop Duplication, the quiet wait is cut to this: AcquireNextFrame
@@ -112,7 +113,7 @@ const WARM_FOR: Duration = Duration::from_secs(3);
 const COVER_EVERY: Duration = Duration::from_millis(500);
 const COVER_POLL: Duration = Duration::from_millis(100);
 /// The longest the loop sleeps while all its glass is frozen and the foreground window is watched by an event: the net for a frozen
-/// window that another program moves or resizes (no event reaches the engine for that).
+/// window that another program moves or resizes, should the event for that (`watch.rs`) not be there.
 const FROZEN_NET: Duration = Duration::from_millis(1000);
 /// How often the power state (and with it the capture rate) is looked at.
 /// The pauses before a capture session that could not be opened again (after it had worked in this run) is tried once more. A failure
@@ -1187,6 +1188,8 @@ struct Engine {
     last_scan: Instant,
     /// A menu opened: the next turn scans whatever the clock says (`Cmd::ScanNow`).
     scan_now: bool,
+    /// One of our windows moved (`Cmd::Moved`): the next turn reads its place without waiting for a frame first.
+    move_woke: bool,
     /// The popup menus among the windows `foreign` holds (a menu is told from a glass window by its class at the scan; the set
     /// remembers it for the time the window is held after it left the scan).
     menus: BTreeSet<isize>,
@@ -1297,6 +1300,7 @@ impl Engine {
             foreign: Foreign::default(),
             last_scan: Instant::now(),
             scan_now: false,
+            move_woke: false,
             menus: BTreeSet::new(),
             turns: Turns::default(),
             last_access_check: Instant::now(),
@@ -1428,6 +1432,7 @@ impl Engine {
             Cmd::CareChanged => {}
             // (the scan's own clock is set back: the next turn, which comes at once, looks)
             Cmd::ScanNow => self.scan_now = true,
+            Cmd::Moved => self.move_woke = true,
             Cmd::RevealStart => self.begin_reveal(),
             Cmd::RevealEnd => self.end_reveal(),
         }
@@ -1455,8 +1460,8 @@ impl Engine {
     }
 
     fn frame_wait_unheld_ms(&self) -> u32 {
-        if self.paced() {
-            0 // the display paces the turn (`pace`); a frame that is not there yet is taken next turn
+        if self.paced() || self.move_woke {
+            0 // the display paces the turn (`pace`), or a window moved; a frame that is not there yet is taken next turn
         } else if self.shape_moving() {
             SHAPE_WAIT_MS
         } else if self.last_activity.elapsed() > QUIET_AFTER {
@@ -1465,8 +1470,8 @@ impl Engine {
             // whose wait also ends for a command; Desktop Duplication's cannot be interrupted, so a longer wait would delay a lens.
             rest::quiet_wait_ms(ms, self.mode == CaptureMode::Session, self.none_in_front())
         } else if self.mode == CaptureMode::Session && self.none_in_front() {
-            // NOT QUIET, BUT NOTHING IN FRONT. The short wait exists to notice a glass window that MOVES (nothing says so: its place is
-            // read every turn), and a window that is neither in front nor under the pointer is not being dragged. Everything else it
+            // NOT QUIET, BUT NOTHING IN FRONT. The short wait exists to notice a glass window that MOVES when no event says so (`watch.rs`:
+            // its place is read every turn), and a window that is neither in front nor under the pointer is not being dragged. Everything else it
             // could be owed ends a session's wait by itself: a frame does, a command does (a shape that changes, a lens, a window that
             // comes to the front or under the pointer), and a draw that is held back has its own deadline (`draw_wait`). Without this
             // a video beside the dock kept the thread at 125 turns a second for as long as it played: the picture behind the dock's
@@ -1645,6 +1650,23 @@ impl Engine {
         true
     }
 
+    /// Takes the frames of this turn, without waiting for one when a window moved. Returns whether the turn has had its wait: one that a
+    /// move woke has none owed at its end either, where a new frame would not end it. Holds for one turn, so a drag cannot make a busy loop.
+    fn pump_unless_moved(&mut self) -> bool {
+        let woken = self.move_woke;
+        let waited = self.pump();
+        self.move_woke = false;
+        waited || woken
+    }
+
+    /// Reads where the windows are once the wait of a turn is over. Returns whether one came into view.
+    fn measure_after_wait(&mut self) -> bool {
+        let seen_before = self.active_set();
+        super::clear_move_pending();
+        self.measure_all();
+        !self.active_set().is_subset(&seen_before)
+    }
+
     /// One turn of the loop. False ends the thread.
     fn step(&mut self) -> bool {
         self.turns.turns += 1;
@@ -1699,7 +1721,7 @@ impl Engine {
         self.sync_monitors();
         self.sync_pace();
         lap.mark(&mut self.turns, 1);
-        let waited = self.pump();
+        let waited = self.pump_unless_moved();
         lap.mark(&mut self.turns, 2);
         // (only the Windows 10 capture can be asked mid-turn to show itself for a snip: the other modes take commands at the turn's
         // start as before)
@@ -1714,9 +1736,7 @@ impl Engine {
         // The window may have moved while we waited for the frame. A covered window that moved is in view (its owner moved it) and so
         // active now, while its monitor's capture may still be parked: it is resumed before anything is drawn from it, and the turn does
         // not wait (the new frame is asked for by the resume).
-        let seen_before = self.active_set();
-        self.measure_all();
-        let appeared = !self.active_set().is_subset(&seen_before);
+        let appeared = self.measure_after_wait();
         lap.mark(&mut self.turns, 0);
         if appeared {
             self.sync_monitors();
@@ -2817,6 +2837,30 @@ mod tests {
             e.wins.get_mut(&1).unwrap().shape_changed = Some(Instant::now() - SHAPE_ACTIVE - Duration::from_millis(1));
             assert_eq!(e.frame_wait_ms(), QUIET_WAIT_MS, "{mode:?}: at rest again");
         }
+    }
+
+    /// A window that moved is measured and drawn at once, and only once: the turn after it waits as always.
+    #[test]
+    fn a_move_takes_the_wait_out_of_one_turn_only() {
+        let mut e = idle_engine(CaptureMode::Session);
+        let mut w = Win::new(1, GlassOptions::window(true));
+        w.visible = true;
+        e.wins.insert(1, w);
+        assert_eq!(e.frame_wait_ms(), QUIET_WAIT_MS);
+        e.command(Cmd::Moved);
+        assert_eq!(e.frame_wait_ms(), 0);
+        assert!(e.pump_unless_moved(), "no wait is owed at the end of the turn");
+        assert!(e.frame_wait_ms() >= FRAME_WAIT_MS, "the next turn waits for a frame again");
+        assert!(!e.pump_unless_moved(), "and one that had no frame to wait for still waits at its end");
+    }
+
+    /// Every look at the windows lets the next move be reported. Without this one move would be the last the engine is told of.
+    #[test]
+    fn a_look_at_the_windows_lets_the_next_move_be_reported() {
+        let mut e = idle_engine(CaptureMode::Session);
+        super::super::MOVE_PENDING.store(true, std::sync::atomic::Ordering::Release);
+        e.measure_after_wait();
+        assert!(!super::super::MOVE_PENDING.load(std::sync::atomic::Ordering::Acquire));
     }
 
     /// The look is part of what the loop guard compares: the same picture with another look is not skipped.
