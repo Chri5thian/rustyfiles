@@ -457,8 +457,9 @@ pub fn is_hidden_by_cloak(hwnd: isize, value: u32) -> bool {
 pub(crate) fn is_opening(hwnd: isize) -> bool {
     OPENING.lock().unwrap_or_else(|e| e.into_inner()).contains(&hwnd)
 }
-/// The mean brightness (0 to 1) of the backdrop under each window's glass, as of its last draw that looked at the backdrop. Written by
-/// the engine thread from the bytes the loop guard reads back anyway; read by the app through [`backdrop_luma`].
+/// The mean brightness (0 to 1) of the backdrop under each window's glass, as of its last draw that read the backdrop back (one that only
+/// follows a move does not). Written by the engine thread from the bytes the loop guard reads back anyway; read by the app through
+/// [`backdrop_luma`].
 static LUMAS: LazyLock<Mutex<HashMap<isize, f32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Per-window count of presented swap-chain frames, incremented after each Present so callers can synchronize handoffs with a real frame.
 static PRESENT_SEQS: Mutex<BTreeMap<isize, u64>> = Mutex::new(BTreeMap::new());
@@ -704,10 +705,10 @@ pub(crate) fn set_luma(hwnd: isize, luma: f32) {
 /// How bright the backdrop under the window's glass is: the mean of what is behind the glass itself (not its padding; for a glass that is
 /// only a [`GlassOptions::shape`] inside a larger window, what is behind the SHAPE, not the rest of the window), 0 (black) to 1
 /// (white), by the eye's weights on the encoded colours (what a person calls light or dark). `None` while it is not known: the window
-/// has no glass, the engine has not drawn it yet, or the glass failed. It is worked out from the bytes the loop guard reads back at each
-/// draw anyway, so asking costs the GPU nothing, and the value is that of the last draw that looked at the backdrop (the engine keeps
-/// no more than one value per window and draws only when something changed; a draw that only moves the shape reads nothing back and
-/// leaves the value as it was). Cheap, from any thread; the app can poll it a few times
+/// has no glass, the engine has not drawn it yet, or the glass failed. It is worked out from the bytes the loop guard reads back anyway, so
+/// asking costs the GPU nothing, and the value is that of the last draw that read the backdrop back (the engine keeps no more than one
+/// value per window and draws only when something changed; a draw that only moves the shape, or only follows the window, reads nothing
+/// back and leaves the value as it was; a window that moved is read back a moment after it came to rest). Cheap, from any thread; the app can poll it a few times
 /// a second to pick light or dark text for what lies behind.
 pub fn backdrop_luma(hwnd: isize) -> Option<f32> {
     lumas().get(&hwnd).copied()

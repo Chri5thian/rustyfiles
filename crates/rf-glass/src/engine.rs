@@ -538,7 +538,8 @@ unsafe fn monitors_also(r: RECT, main: isize) -> [isize; 2] {
 /// What was last put on the screen for a window. A draw that would produce the same is not made.
 #[derive(Clone, Copy, PartialEq)]
 struct Presented {
-    hash: u64,
+    /// The fingerprint of the backdrop. `None`: it was drawn for a move and not read back (`only_moved`), so it equals no fingerprint.
+    hash: Option<u64>,
     geo: Geometry,
     look: Look,
     /// Where the lenses were drawn and how opaque: a moving lens makes a draw different, a resting one does not.
@@ -858,6 +859,25 @@ impl Win {
         self.stale = true;
     }
 
+    /// The fingerprint of the backdrop the last draw left, when that backdrop can be drawn from again (only a lens or the shape moved).
+    fn kept_hash(&self) -> Option<Option<u64>> {
+        self.presented.filter(|_| !self.stale).map(|p| p.hash)
+    }
+
+    /// Whether drawing at `g` only follows a move: same size as the last picture, another place. The loop guard cannot skip such a draw,
+    /// so reading the backdrop back (which waits for the graphics card) would only make the glass trail further behind the window.
+    fn only_moved(&self, g: &Geometry) -> bool {
+        self.presented.is_some_and(|p| (p.geo.w, p.geo.h) == (g.w, g.h) && p.geo.origin != g.origin)
+    }
+
+    /// A window at rest after a move is drawn once more, with the backdrop read back: for its brightness and for the loop guard.
+    fn settle(&mut self, now: Instant) {
+        let unread = self.presented.is_some_and(|p| p.hash.is_none());
+        if unread && self.last_draw.is_some_and(|t| now.saturating_duration_since(t) >= SHAPE_ACTIVE) {
+            self.restale();
+        }
+    }
+
     /// Whether this window still holds a swap chain or backdrop pyramid on `adapter`.
     fn uses_adapter(&self, adapter: AdapterId) -> bool {
         self.target.as_ref().is_some_and(|t| t.adapter == adapter) || self.region_adapter == Some(adapter)
@@ -992,9 +1012,9 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
     }
     let lenses = w.lenses.draw_list();
     let t0 = Instant::now();
-    let (mut prepared, hash) = match w.presented.map(|p| p.hash) {
+    let (mut prepared, hash) = match w.kept_hash() {
         // only a lens moved: the region still holds the backdrop of the last draw, and its fingerprint is that draw's
-        Some(hash) if !w.stale => {
+        Some(hash) => {
             w.stats.reused += 1;
             (reuse(region, mirror, &g, &look), hash)
         }
@@ -1004,17 +1024,23 @@ unsafe fn draw(gfx: &Gfx, mon: &Monitor, others: &[&Monitor], w: &mut Win) -> Re
                 .filter_map(|m| m.mirror().map(|s| (s, (m.rect().left - mrect.left, m.rect().top - mrect.top))))
                 .collect();
             let prepared = gpu::prep_with(&gfx.r, region, mirror, &extra, &g, &look, false);
-            // THE LOOP GUARD. Our own Present can make the compositor produce a new duplication frame whose picture (without our excluded
-            // window) is unchanged; drawing for it would keep the engine busy at the refresh rate for ever. So a coarse level of the backdrop
-            // is read back, and when it, the geometry, the look and the lenses all equal the last presented state, nothing is drawn.
-            let read = region.read_back(&gfx.r.g, g.glass_rect()).map_err(|e| ctx("reading the backdrop back", e))?;
-            // the same bytes tell how bright the backdrop under the glass (the SHAPE, when there is one) is (`backdrop_luma`); no extra
-            // pass, copy or wait
-            if let Some(luma) = read.luma {
-                super::set_luma(w.hwnd, luma);
-            }
+            let hash = if w.only_moved(&g) {
+                None
+            } else {
+                // THE LOOP GUARD. Our own Present can make the compositor produce a new duplication frame whose picture (without our
+                // excluded window) is unchanged; drawing for it would keep the engine busy at the refresh rate for ever. So a coarse level
+                // of the backdrop is read back, and when it, the geometry, the look and the lenses all equal the last presented state,
+                // nothing is drawn.
+                let read = region.read_back(&gfx.r.g, g.glass_rect()).map_err(|e| ctx("reading the backdrop back", e))?;
+                // the same bytes tell how bright the backdrop under the glass (the SHAPE, when there is one) is (`backdrop_luma`); no
+                // extra pass, copy or wait
+                if let Some(luma) = read.luma {
+                    super::set_luma(w.hwnd, luma);
+                }
+                Some(read.hash)
+            };
             w.stale = false;
-            (prepared, read.hash)
+            (prepared, hash)
         }
     };
     prepared.set_lenses(&look, &lenses);
@@ -2388,6 +2414,7 @@ impl Engine {
 
     fn draw_dirty(&mut self) {
         let now = Instant::now();
+        self.wins.values_mut().for_each(|w| w.settle(now));
         let gap = rest::gap_for(rest::behind_fps());
         let todo: Vec<isize> =
             self.wins.values().filter(|w| w.active() && w.dirty && (w.draw_due(now, gap) || w.lens_on_old_backdrop(true))).map(|w| w.hwnd).collect();
@@ -2868,7 +2895,7 @@ mod tests {
     fn the_loop_guard_sees_a_new_look() {
         let geo = Geometry { w: 400, h: 300, origin: (0, 0), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
         let lenses = LensList::default();
-        let a = Presented { hash: 7, geo, look: Look::regular(false, &LookParams::DEFAULT), lenses, effects: super::super::GlassEffects::default() };
+        let a = Presented { hash: Some(7), geo, look: Look::regular(false, &LookParams::DEFAULT), lenses, effects: super::super::GlassEffects::default() };
         let b = Presented { look: Look::regular(false, &LookParams { frost: 80.0, ..LookParams::DEFAULT }), ..a };
         let same = a;
         assert!(same == a && a != b);
@@ -2998,6 +3025,45 @@ mod tests {
         assert_eq!(geo.window_look(p, true), LookParams { refraction: 0.0, ..p });
     }
 
+    /// Following a window that moves does not wait for the graphics card; everything else is still checked by the loop guard.
+    #[test]
+    fn only_a_move_is_drawn_without_reading_the_backdrop_back() {
+        let mut w = settled_window(1, geo_at(0, 0, 400, 300, 1));
+        let last = w.presented.unwrap();
+        assert!(w.only_moved(&Geometry { origin: (10, 0), ..last.geo }));
+        assert!(!w.only_moved(&last.geo), "a new picture behind a window that stands still");
+        assert!(!w.only_moved(&Geometry { origin: (10, 0), w: 500, ..last.geo }), "a new size");
+        assert!(w.presented != Some(Presented { hash: None, ..last }), "a backdrop that was not read equals none that was");
+        w.presented = Some(Presented { hash: None, ..last });
+        assert_eq!(w.kept_hash(), Some(None), "a lens still slides on a backdrop that was not read");
+        w.stale = true;
+        assert_eq!(w.kept_hash(), None);
+        w.presented = None;
+        assert!(!w.only_moved(&last.geo) && w.kept_hash().is_none(), "nothing was drawn yet");
+    }
+
+    /// After a move the backdrop is read back once, when the window is at rest: the dock takes its text colour from it.
+    #[test]
+    fn a_window_at_rest_after_a_move_is_checked_once() {
+        let mut e = idle_engine(CaptureMode::Session);
+        let mut w = settled_window(1, geo_at(0, 0, 400, 300, 1));
+        w.covered = true; // (there is no real window behind the handle: `draw_dirty` marks this one and does not draw it)
+        let read = w.presented.unwrap();
+        w.presented = Some(Presented { hash: None, ..read });
+        w.last_draw = Some(Instant::now() + SHAPE_ACTIVE); // (ahead, so that a busy PC cannot make it old)
+        e.wins.insert(1, w);
+        e.draw_dirty();
+        assert!(!e.wins[&1].dirty, "still moving");
+        e.wins.get_mut(&1).unwrap().last_draw = Some(Instant::now() - SHAPE_ACTIVE);
+        e.draw_dirty();
+        let w = e.wins.get_mut(&1).unwrap();
+        assert!(w.dirty && w.stale, "drawn from a new backdrop");
+        assert!(!w.only_moved(&read.geo), "at the same place, so it is read back");
+        (w.dirty, w.stale, w.presented) = (false, false, Some(read));
+        e.draw_dirty();
+        assert!(!e.wins[&1].dirty, "once");
+    }
+
     /// A window that is shown, measured, drawn and at rest.
     fn settled_window(hwnd: isize, geo: WinGeo) -> Win {
         let mut w = Win::new(hwnd, GlassOptions::window(true));
@@ -3006,7 +3072,7 @@ mod tests {
         w.dirty = false;
         w.stale = false;
         let g = Geometry { w: geo.w, h: geo.h, origin: (geo.x, geo.y), scale: 1.0, radius_px: 8.0, cut_corners: false, shape: None, shadow: None, notch_ear: None };
-        w.presented = Some(Presented { hash: 7, geo: g, look: Look::regular(true, &LookParams::DEFAULT), lenses: LensList::default(), effects: super::super::GlassEffects::default() });
+        w.presented = Some(Presented { hash: Some(7), geo: g, look: Look::regular(true, &LookParams::DEFAULT), lenses: LensList::default(), effects: super::super::GlassEffects::default() });
         w
     }
 
