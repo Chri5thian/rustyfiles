@@ -40,7 +40,7 @@
 //! HOW A PROCESS KNOWS THE OTHERS. Every glass window carries a window property (`PROP`, the value is its process id) from the moment
 //! it is attached until its glass ends. A window property lives and dies with its window, so there is nothing to clean up after a crash
 //! and a handle that is handed to another window later does not carry it. The engine looks at the top-level windows (`scan`, one
-//! `GetPropW` per window and only a rectangle for the few that carry the property) every `SCAN_EVERY` while some glass is seen.
+//! `GetPropW` per window that is shown and only a rectangle for the few that carry the property) every `SCAN_EVERY` while some glass is seen.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -252,16 +252,18 @@ unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
     let key = h.0 as isize;
     let mine = w.mine.contains(&key);
     unsafe {
+        // Whether it is shown comes first: Windows answers that without a call into the kernel, and it rules out nearly every window of
+        // the desktop. The property below is such a call, and while a window is dragged each one waits its turn behind the move: for
+        // 854 windows, 45 of them shown, a scan took 60 to 78 ms (3 ms at rest), and the glass stood still for as long.
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return BOOL(1);
+        }
         // A popup menu of ANY program, this one included, is taken like a glass window of another process: it stands in front of the
         // glass (a tray menu over the dock's island) and nobody can register it, the menu being Windows' own window in its owner's
         // process. Without this the glass shows the menu again, bent, around the menu (seen with
         // DirectLook's tray menu over the dock).
         let menu = !mine && GetClassLongPtrW(h, GCW_ATOM) & 0xFFFF == MENU_CLASS_ATOM;
-        // the property first: it is the cheap test that rules out nearly every window of the desktop
         if !mine && !menu && !is_marked(h) {
-            return BOOL(1);
-        }
-        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
             return BOOL(1);
         }
         if menu {
