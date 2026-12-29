@@ -924,8 +924,8 @@ impl Win {
     fn geometry_changed(&mut self, g: WinGeo, now: Instant) {
         // (one step alone is a program that puts the window somewhere, or a window that comes back: not worth a layer)
         match self.geo.filter(|_| self.presented.is_some()) {
-            Some(o) if (o.w, o.h) != (g.w, g.h) => (self.moved_at, self.sliding) = (None, false),
-            Some(o) if (o.x, o.y) != (g.x, g.y) => {
+            // (a new size as well: the layer has the whole monitor, so it is there already where an edge is pulled to)
+            Some(o) if (o.x, o.y, o.w, o.h) != (g.x, g.y, g.w, g.h) => {
                 self.sliding = self.moved_at.is_some_and(|t| now.saturating_duration_since(t) < slide::REST);
                 self.moved_at = Some(now);
             }
@@ -1041,9 +1041,11 @@ impl Win {
         }
     }
 
-    /// Whether a layer is to be made for this window, or drawn again.
+    /// Whether a layer is to be made for this window, or drawn again. (One step alone makes none, but one that is seen follows the screen:
+    /// a video behind the window would stand still until the glass closes.)
     fn wants_layer(&self, now: Instant) -> bool {
-        self.slides && self.sliding && self.share(now) == 1.0
+        let seen = self.presented.is_some_and(|p| p.see_through > 0.0);
+        self.slides && (self.sliding || seen) && self.share(now) == 1.0
     }
 
     /// How much of the layer below should show through the glass now.
@@ -2704,7 +2706,8 @@ impl Engine {
             }
             match drawn {
                 Ok(_) => {
-                    w.dirty = owed || newer;
+                    // (nothing presented: the surfaces for a new size could not be made, and the next draw does without them)
+                    w.dirty = owed || newer || w.presented.is_none();
                     if looked && !owed {
                         w.last_draw = Some(Instant::now());
                     }
@@ -3092,7 +3095,7 @@ mod tests {
         assert!(!e.pump_unless_moved(), "and one that had no frame to wait for still waits at its end");
     }
 
-    /// The layer under the glass is for a window that is being moved: not for one step, not for a resize, not for a window that comes back.
+    /// The layer under the glass is for a window that is being moved or resized: not for one step, not for a window that comes back.
     #[test]
     fn only_a_window_that_keeps_moving_slides() {
         let t = Instant::now();
@@ -3109,13 +3112,18 @@ mod tests {
         assert!(!w.wants_layer(ms(20)), "nobody can move the layer");
         w.slides = true;
         w.geometry_changed(geo_at(20, 0, 500, 300, 1), ms(16));
-        assert!(!w.wants_layer(ms(16)) && w.share(ms(16)) == 0.0, "a resize");
-        w.geometry_changed(geo_at(30, 0, 500, 300, 1), ms(24));
-        w.geometry_changed(geo_at(40, 0, 500, 300, 1), ms(5000));
-        assert!(!w.wants_layer(ms(5000)), "steps far apart");
+        assert!(w.wants_layer(ms(16)) && w.share(ms(16)) == 1.0, "an edge is pulled");
+        w.geometry_changed(geo_at(20, 0, 900, 600, 1), ms(4000));
+        assert!(!w.wants_layer(ms(4000)), "one new size alone, as when it is maximized");
+        w.geometry_changed(geo_at(40, 0, 900, 600, 1), ms(9000));
+        assert!(!w.wants_layer(ms(9000)), "steps far apart");
+        let closed = w.presented;
+        w.presented = closed.map(|p| Presented { see_through: 1.0, ..p });
+        assert!(w.wants_layer(ms(9000)), "a layer from the last drag that shows through again");
+        w.presented = closed;
         w.presented = None;
-        w.geometry_changed(geo_at(50, 0, 500, 300, 1), ms(5010));
-        assert!(!w.wants_layer(ms(5010)) && w.moved_at.is_none(), "a window that comes back");
+        w.geometry_changed(geo_at(50, 0, 900, 600, 1), ms(9010));
+        assert!(!w.wants_layer(ms(9010)) && w.moved_at.is_none(), "a window that comes back");
     }
 
     /// The layer has the plain pane of a window: any other glass keeps drawing itself.
