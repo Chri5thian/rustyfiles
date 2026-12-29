@@ -25,6 +25,7 @@
 //! WHEN. From the second step of a move until the window has rested for `REST`; the layer is kept a little longer for the next move
 //! (`KEEP`) and then goes. Otherwise a window has none, and its glass is what it always was.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -32,12 +33,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::DirectComposition::{IDCompositionDevice, IDCompositionSurface, IDCompositionVisual};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain1;
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, MONITOR_DEFAULTTONEAREST, MonitorFromWindow};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, GetWindowThreadProcessId, SWP_NOMOVE, SWP_NOSIZE, WINDOWPOS, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+    EnumWindows, GW_OWNER, GetClientRect, GetWindow, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, SWP_NOMOVE, SWP_NOSIZE,
+    WINDOWPOS, WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE, WM_MOVE, WM_NCDESTROY, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
 };
+use windows::core::BOOL;
 
 use super::engine::monitors_also;
 
@@ -269,9 +272,79 @@ fn only_moves(p: &WINDOWPOS, window: RECT) -> bool {
     p.flags.contains(SWP_NOSIZE) || (p.cx, p.cy) == (window.right - window.left, window.bottom - window.top)
 }
 
+/// How often the interface hears where a dragged window is. (A dialog that opens meanwhile is placed by it.)
+const TELL: Duration = Duration::from_millis(50);
+
+/// A window of this thread that the user drags by its title or an edge.
+#[derive(Clone, Copy)]
+struct Drag {
+    hwnd: isize,
+    /// No window has to come along.
+    alone: bool,
+    /// The step under way changes nothing in the window, so the interface can hear of it later.
+    quiet: bool,
+    /// The monitor the interface knows the window on, and when it was told.
+    hmon: isize,
+    told: Instant,
+    /// The place it has not been told.
+    untold: Option<LPARAM>,
+}
+
+thread_local! {
+    static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+}
+
+fn dragged(h: HWND) -> Option<Drag> {
+    DRAG.get().filter(|d| d.hwnd == h.0 as isize)
+}
+
+/// Whether a window that is seen belongs to this one and has to come along: the preview of a document or a video is a window of another
+/// thread, which the interface puts in its place at every step. (Asked once a drag: all windows of a PC take about 3 ms.)
+unsafe fn has_company(h: HWND) -> bool {
+    unsafe extern "system" fn look(w: HWND, of: LPARAM) -> BOOL {
+        let (owner, found) = &mut *(of.0 as *mut (HWND, bool));
+        *found = IsWindowVisible(w).as_bool() && GetWindow(w, GW_OWNER).is_ok_and(|o| o == *owner);
+        BOOL::from(!*found)
+    }
+    let mut of = (h, false);
+    // (it says "failed" when the look ends early)
+    let _ = EnumWindows(Some(look), LPARAM(&mut of as *mut _ as isize));
+    of.1
+}
+
+/// Whether the interface is told of this step later. WHY: it draws itself again for every `WM_MOVE`, though nothing in it changed, and that
+/// time is missing for the next step. It has to know at once when the window comes onto another monitor (its scale) and while an edge is
+/// pulled.
+unsafe fn keeps_step(h: HWND, lp: LPARAM) -> bool {
+    let Some(d) = dragged(h) else { return false };
+    let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize;
+    let keeps = d.alone && d.quiet && d.hmon == hmon && d.told.elapsed() < TELL;
+    DRAG.set(Some(if keeps { Drag { untold: Some(lp), ..d } } else { Drag { hmon, told: Instant::now(), untold: None, ..d } }));
+    keeps
+}
+
 unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, id: usize, _data: usize) -> LRESULT {
-    if msg == WM_NCDESTROY {
-        let _ = RemoveWindowSubclass(h, Some(window_proc), id);
+    match msg {
+        WM_MOVE if keeps_step(h, lp) => return LRESULT(0),
+        WM_ENTERSIZEMOVE => {
+            let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize;
+            DRAG.set(Some(Drag { hwnd: h.0 as isize, alone: !has_company(h), quiet: false, hmon, told: Instant::now(), untold: None }));
+        }
+        WM_EXITSIZEMOVE => {
+            if let Some(d) = dragged(h) {
+                DRAG.set(None);
+                if let Some(at) = d.untold {
+                    DefSubclassProc(h, WM_MOVE, WPARAM(0), at);
+                }
+            }
+        }
+        WM_NCDESTROY => {
+            if dragged(h).is_some() {
+                DRAG.set(None);
+            }
+            let _ = RemoveWindowSubclass(h, Some(window_proc), id);
+        }
+        _ => {}
     }
     let answer = DefSubclassProc(h, msg, wp, lp);
     if (msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED) && shifts().contains_key(&(h.0 as isize)) {
@@ -281,6 +354,11 @@ unsafe extern "system" fn window_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM,
             let (mut r, p) = (RECT::default(), &*(lp.0 as *const WINDOWPOS));
             origin = origin.filter(|_| GetWindowRect(h, &mut r).is_ok()).and_then(|o| next_origin(p, r, o));
             ahead = only_moves(p, r).then(Instant::now);
+            if let Some(d) = dragged(h) {
+                // (an edge that is pulled and a glass that does not follow yet: as ever)
+                let quiet = ahead.is_some() && shifts().get(&d.hwnd).is_some_and(|s| s.shows != Shows::Chain);
+                DRAG.set(Some(Drag { quiet, ..d }));
+            }
         }
         let mut step = None;
         if let Some(o) = origin
@@ -474,6 +552,72 @@ mod tests {
             assert!(!rim_drawn(win, Some((2, 1))), "the step is made: the next picture is the engine's again");
         }
         rim_drawn(win, None);
+    }
+
+    #[test]
+    fn the_interface_hears_of_quiet_steps_now_and_then_and_of_the_last_one() {
+        let h = HWND(-9 as _);
+        let here = unsafe { MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST).0 as isize };
+        let quiet = Drag { hwnd: -9, alone: true, quiet: true, hmon: here, told: Instant::now() + Duration::from_secs(60), untold: None };
+        let keeps = |lp| unsafe { keeps_step(h, LPARAM(lp)) };
+        let untold = || DRAG.get().unwrap().untold.map(|p| p.0);
+        assert!(!keeps(1), "nobody drags it");
+        DRAG.set(Some(quiet));
+        assert!(keeps(1) && keeps(2));
+        assert_eq!(untold(), Some(2), "the last place is told at the end");
+        for (told, why) in [
+            (Drag { alone: false, ..quiet }, "a preview has to come along"),
+            (Drag { quiet: false, ..quiet }, "an edge is pulled"),
+            (Drag { hmon: here + 1, ..quiet }, "it came onto another monitor"),
+            (Drag { told: Instant::now() - TELL, ..quiet }, "it has not heard for a while"),
+        ] {
+            DRAG.set(Some(Drag { untold: Some(LPARAM(2)), ..told }));
+            assert!(!keeps(3), "{why}");
+            assert_eq!(untold(), None, "{why}: nothing is left to tell");
+        }
+        assert!(dragged(HWND(-10 as _)).is_none(), "another window that goes does not end this drag");
+        DRAG.set(None);
+    }
+
+    #[test]
+    fn a_preview_of_another_thread_is_company() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, MSG, PM_REMOVE, PeekMessageW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+        let window = |style, owner: Option<isize>| unsafe {
+            let owner = owner.map(|o| HWND(o as _));
+            CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, w!("STATIC"), None, style, 0, 0, 0, 0, owner, None, None, None).unwrap()
+        };
+        let main = window(WS_POPUP, None);
+        let (h, company) = (main.0 as isize, || unsafe { has_company(main) });
+        let hidden = window(WS_POPUP, Some(h));
+        assert!(!company(), "nobody sees it");
+        let (made, done) = (std::sync::mpsc::channel(), std::sync::mpsc::channel::<()>());
+        let preview = std::thread::spawn(move || {
+            let w = window(WS_POPUP | WS_VISIBLE, Some(h));
+            made.0.send(()).unwrap();
+            let _ = done.1.recv();
+            unsafe { DestroyWindow(w).unwrap() };
+        });
+        // (Windows asks the owner while such a window is made and goes, and the owner answers when its thread takes its messages)
+        let answer = || unsafe {
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_REMOVE);
+            std::thread::yield_now();
+        };
+        while made.1.try_recv().is_err() {
+            answer();
+        }
+        assert!(company());
+        done.0.send(()).unwrap();
+        while !preview.is_finished() {
+            answer();
+        }
+        preview.join().unwrap();
+        assert!(!company());
+        for w in [hidden, main] {
+            unsafe { DestroyWindow(w).unwrap() };
+        }
     }
 
     #[test]
