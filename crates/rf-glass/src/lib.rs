@@ -101,7 +101,7 @@ use std::sync::{LazyLock, Mutex};
 
 use crossbeam_channel::Sender;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowDisplayAffinity, GetWindowThreadProcessId, IsWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
 };
@@ -647,6 +647,10 @@ fn send(mut cmd: Cmd) -> bool {
     }
     let (tx, rx) = crossbeam_channel::unbounded();
     let spawned = std::thread::Builder::new().name("rf-glass".into()).spawn(move || {
+        // A window that is dragged waits for its glass. At ordinary priority this thread had to queue behind every busy program: with all
+        // cores at work the rim came 30 ms after the window. It sleeps between its turns, so it takes nothing from them.
+        // SAFETY: plain calls on this thread's own pseudo handle; when it fails the thread keeps the priority it has.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
         // only effective in debug builds and tests (see the module docs): a release build aborts on a panic
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine::run(rx)));
         if r.is_err() {
