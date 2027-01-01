@@ -19,8 +19,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPSTART, GetMessageW, MSG, OBJID_WINDOW, TranslateMessage,
-    WINEVENT_OUTOFCONTEXT,
+    DispatchMessageW, EVENT_OBJECT_LOCATIONCHANGE, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MENUPOPUPEND, EVENT_SYSTEM_MENUPOPUPSTART,
+    EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZESTART, GetMessageW, MSG, OBJID_WINDOW,
+    TranslateMessage, WINEVENT_OUTOFCONTEXT,
 };
 
 use super::Cmd;
@@ -58,10 +59,12 @@ pub(super) fn start() -> bool {
             if hook.is_invalid() {
                 return;
             }
-            // (without this one a menu is still found, by the scan's own clock, a little later)
-            let menu_hook = unsafe { SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPSTART, None, Some(on_menu), 0, 0, WINEVENT_OUTOFCONTEXT) };
+            // Without these, menus, drags, and minimizes are still caught by the periodic scan (#8499).
+            let menu_hook = unsafe { SetWinEventHook(EVENT_SYSTEM_MENUPOPUPSTART, EVENT_SYSTEM_MENUPOPUPEND, None, Some(on_menu), 0, 0, WINEVENT_OUTOFCONTEXT) };
+            let move_hook = unsafe { SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, None, Some(on_menu), 0, 0, WINEVENT_OUTOFCONTEXT) };
+            let min_hook = unsafe { SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, None, Some(on_menu), 0, 0, WINEVENT_OUTOFCONTEXT) };
             // (without this one a move is still noticed, one wait for a frame later)
-            let move_hook = unsafe { SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_location), GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT) };
+            let place_hook = unsafe { SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(on_location), GetCurrentProcessId(), 0, WINEVENT_OUTOFCONTEXT) };
             let mut msg = MSG::default();
             unsafe {
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -69,11 +72,10 @@ pub(super) fn start() -> bool {
                     DispatchMessageW(&msg);
                 }
                 let _ = UnhookWinEvent(hook);
-                if !menu_hook.is_invalid() {
-                    let _ = UnhookWinEvent(menu_hook);
-                }
-                if !move_hook.is_invalid() {
-                    let _ = UnhookWinEvent(move_hook);
+                for h in [menu_hook, move_hook, min_hook, place_hook] {
+                    if !h.is_invalid() {
+                        let _ = UnhookWinEvent(h);
+                    }
                 }
             }
         });
